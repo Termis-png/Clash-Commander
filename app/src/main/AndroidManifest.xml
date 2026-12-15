@@ -13,7 +13,7 @@
     <!-- Microphone for voice commands -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Internet for Anthropic API (Opus), Gemini API (Flash), and Roboflow -->
+    <!-- Internet for Anthropic API (Opus) and Roboflow -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Package visibility: allow querying Clash Royale (required Android 11+) -->

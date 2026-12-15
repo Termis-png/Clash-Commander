@@ -1,19 +1,16 @@
 package com.yoyostudios.clashcompanion.command
 
-import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.google.gson.JsonParser
 import com.yoyostudios.clashcompanion.accessibility.ClashCompanionAccessibilityService
-import com.yoyostudios.clashcompanion.BuildConfig
-import com.yoyostudios.clashcompanion.api.GeminiClient
-import com.yoyostudios.clashcompanion.capture.ScreenCaptureService
 import com.yoyostudios.clashcompanion.command.CommandParser.CommandTier
 import com.yoyostudios.clashcompanion.deck.DeckManager
 import com.yoyostudios.clashcompanion.detection.ArenaDetector
 import com.yoyostudios.clashcompanion.detection.HandDetector
 import com.yoyostudios.clashcompanion.overlay.OverlayManager
+import com.yoyostudios.clashcompanion.strategy.LocalRulesEngine
 import com.yoyostudios.clashcompanion.strategy.OpusCoach
 import com.yoyostudios.clashcompanion.util.Coordinates
 import kotlinx.coroutines.*
@@ -23,7 +20,7 @@ import kotlinx.coroutines.*
  *
  *  - FAST path: card slot tap + zone tap via AccessibilityService (~170ms)
  *  - QUEUE path: buffered commands that auto-play when card appears in hand
- *  - SMART path: Gemini Flash real-time tactical decisions using Opus playbook
+ *  - SMART path: local rules engine tactical decisions using Opus playbook (offline)
  *  - TARGETING path: spell placement on Roboflow-detected enemy troop
  *  - CONDITIONAL path: voice rules triggered by Roboflow arena detection
  *
@@ -32,9 +29,6 @@ import kotlinx.coroutines.*
 object CommandRouter {
 
     private const val TAG = "ClashCompanion"
-
-    private const val VISION_ARENA_TARGET_W = 540
-    private const val VISION_ARENA_JPEG_QUALITY = 60
 
     /** Set by OverlayManager when overlay is shown */
     var overlay: OverlayManager? = null
@@ -258,10 +252,10 @@ object CommandRouter {
     // ── Smart Path Execution (M8) ─────────────────────────────────────
 
     /**
-     * Execute the Smart Path: send context to Gemini Flash for tactical AI decision.
+     * Execute the Smart Path: local rules engine tactical decision (offline).
      *
-     * Assembles: deck + Opus playbook + current hand + arena state + user command.
-     * Gemini returns: {"action":"play","card":"...","zone":"...","reasoning":"..."}.
+     * Assembles: deck + Opus playbook + current hand + arena detections + user command.
+     * LocalRulesEngine returns: {"action":"play","card":"...","zone":"...","reasoning":"..."}.
      * Validates card in hand, executes via Fast Path, shows reasoning on overlay.
      */
     private fun executeSmartPath(
@@ -278,58 +272,30 @@ object CommandRouter {
             return
         }
 
-        if (BuildConfig.GEMINI_API_KEY.isBlank()) {
-            overlay?.updateStatus("Smart Path needs API key — use 'knight left' etc.")
-            Log.w(TAG, "CMD: SMART path skipped — no GEMINI_API_KEY")
-            return
-        }
-
         isBusy = true
         val startMs = System.currentTimeMillis()
         overlay?.updateStatus("SMART: Thinking...")
-        Log.i(TAG, "CMD: SMART path — calling Gemini Flash for '$rawTranscript'")
+        Log.i(TAG, "CMD: SMART path — local rules for '$rawTranscript'")
 
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
-                    val systemPrompt = buildSmartPrompt()
-                    val userMessage = rawTranscript
-
-                    // Use Gemini Vision for defense calls when possible.
-                    // This dramatically improves lane selection and timing without Roboflow.
-                    if (wantsDefenseVision(userMessage)) {
-                        val arenaImg = captureArenaImageBase64()
-                        if (arenaImg != null) {
-                            GeminiClient.chatWithImages(
-                                systemInstruction = systemPrompt,
-                                userText = "ARENA IMAGE PROVIDED. Use it to identify enemy threats and defend NOW.\n\n$userMessage",
-                                images = listOf(arenaImg),
-                                maxTokens = 256,
-                                jsonMode = true
-                            )
-                        } else {
-                            GeminiClient.chat(
-                                systemInstruction = systemPrompt,
-                                userMessage = userMessage,
-                                maxTokens = 256,
-                                jsonMode = true
-                            )
-                        }
-                    } else {
-                        GeminiClient.chat(
-                            systemInstruction = systemPrompt,
-                            userMessage = userMessage,
-                            maxTokens = 256,
-                            jsonMode = true
-                        )
-                    }
-                }
+                val result = LocalRulesEngine.decide(
+                    LocalRulesEngine.Context(
+                        command = rawTranscript,
+                        hand = (0..3).mapNotNull { HandDetector.currentHand[it] },
+                        deck = DeckManager.currentDeck,
+                        playbookJson = OpusCoach.cachedPlaybook,
+                        detections = ArenaDetector.currentDetections,
+                        lastPlayedCard = lastPlayedCard,
+                        lastPlayedZone = lastPlayedZone
+                    )
+                ).toJson()
 
                 val elapsed = System.currentTimeMillis() - startMs
                 Log.i(TAG, "CMD: SMART response in ${elapsed}ms: ${result.take(200)}")
 
                 // Parse JSON response
-                val cleanJson = GeminiClient.cleanJsonResponse(result)
+                val cleanJson = result
                 val json = JsonParser.parseString(cleanJson).asJsonObject
 
                 val action = json.get("action")?.asString ?: "wait"
@@ -354,7 +320,7 @@ object CommandRouter {
                     return@launch
                 }
 
-                // Resolve card name (Gemini may return slightly different casing)
+                // Resolve card name (engine may return slightly different casing)
                 val resolvedCard = resolveCardName(card)
                 if (resolvedCard == null) {
                     overlay?.updateStatus("SMART: Unknown card '$card'")
@@ -363,7 +329,7 @@ object CommandRouter {
                     return@launch
                 }
 
-                // Resolve zone (Gemini returns zone keys like "center", "left_bridge")
+                // Resolve zone (engine returns zone keys like "center", "left_bridge")
                 val resolvedZone = resolveZoneName(zone)
                 if (resolvedZone == null) {
                     overlay?.updateStatus("SMART: Unknown zone '$zone'")
@@ -411,144 +377,23 @@ object CommandRouter {
     }
 
     /**
-     * Build the Gemini system prompt with deck, playbook, hand state, arena, and last played context.
-     */
-    private fun buildSmartPrompt(): String {
-        val deckJson = DeckManager.getDeckJson()
-
-        val playbook = OpusCoach.cachedPlaybook
-        val playbookSection = if (!playbook.isNullOrBlank()) {
-            "STRATEGIC PLAYBOOK (from deep analysis):\n$playbook"
-        } else {
-            "STRATEGIC PLAYBOOK: Not available. Use general Clash Royale knowledge."
-        }
-
-        val hand = HandDetector.currentHand
-        val handCards = (0..3).mapNotNull { hand[it] }.joinToString(", ")
-        val handSection = if (handCards.isNotBlank()) {
-            "CURRENT HAND (cards available to play RIGHT NOW): $handCards"
-        } else {
-            "CURRENT HAND: Unknown (hand detection not ready)"
-        }
-
-        // Arena state from Roboflow (null-safe — may not be active)
-        val arenaSection = buildArenaSection()
-
-        // Last played context for "follow up" lane coherence
-        val lastPlayedSection = if (lastPlayedCard != null && lastPlayedTimeMs > 0) {
-            val agoSec = (System.currentTimeMillis() - lastPlayedTimeMs) / 1000
-            "\nLAST PLAYED: $lastPlayedCard at $lastPlayedZone (${agoSec}s ago)"
-        } else ""
-
-        return """You are a real-time Clash Royale tactical AI. Speed is critical — be decisive.
-
-DECK: $deckJson
-$playbookSection
-$handSection
-$arenaSection$lastPlayedSection
-
-VALID ZONES: left_bridge, right_bridge, center, behind_left, behind_right, back_center, front_left, front_right
-
-If an ARENA screenshot image is provided, use it as ground truth for threats and lane selection.
-Orientation: YOUR side is the BOTTOM of the screen. ENEMY side is the TOP.
-
-Rules:
-- ONLY suggest cards in CURRENT HAND.
-- When user says "defend" or "defense": ALWAYS play a defensive card immediately. Trust the user. Use ARENA STATE and/or the arena screenshot to find the most urgent enemy threat (closest to your towers) and choose the correct lane (left/right). If the threat is already on your side or about to cross, place closer (front_left/front_right/center). If the threat is further away, you can place behind_left/behind_right for a stronger counterpush. Buildings (if in deck) prefer center to pull. Troops MAY also be placed at center when needed to pull (e.g., Hog Rider).
-- When user says "push left" or "push right": play an offensive card at that bridge. Prefer win condition (Giant), then support troops (Musketeer, Archers), then cycle cards.
-- When user says "follow up": support LAST PLAYED card in the SAME LANE. Use playbook synergies (e.g. Giant + Musketeer, Giant + Archers). If last played was at left, play support at left. Never cross lanes for follow-up.
-- When user says "suggest" or gives a vague command: pick the best offensive play from current hand.
-- For ambiguous commands: safest positive-elixir-trade play.
-- Buildings go in "center" or "behind_left"/"behind_right".
-- NEVER return "wait" unless user explicitly asks to wait. Always play a card.
-
-Respond ONLY with JSON: {"action":"play","card":"<exact card name>","zone":"<zone_key>","reasoning":"<15 words max>"}
-Or ONLY if user says wait: {"action":"wait","reasoning":"<15 words max>"}"""
-    }
-
-    private fun wantsDefenseVision(text: String): Boolean {
-        val t = text.lowercase()
-        return t.contains("defend") || t.contains("defense") || t.contains("defence")
-    }
-
-    /**
-     * Capture an arena screenshot suitable for Gemini vision.
-     *
-     * Returns a base64 JPEG (no data: prefix) or null if capture fails.
-     */
-    private fun captureArenaImageBase64(): String? {
-        val frame = ScreenCaptureService.getLatestFrame()
-        if (frame == null || frame.isRecycled) return null
-
-        // Copy immediately to avoid ScreenCaptureService recycling races.
-        val safeCopy = try {
-            frame.copy(Bitmap.Config.ARGB_8888, false)
-        } catch (e: Exception) {
-            Log.w(TAG, "CMD: Arena frame copy failed: ${e.message}")
-            null
-        } ?: return null
-
-        try {
-            val top = Coordinates.ARENA_CROP_TOP
-            val bottom = Coordinates.ARENA_CROP_BOTTOM
-            val height = bottom - top
-            if (top < 0 || height <= 0 || top + height > safeCopy.height) return null
-
-            val crop = Bitmap.createBitmap(safeCopy, 0, top, safeCopy.width, height)
-
-            val targetW = VISION_ARENA_TARGET_W
-            val targetH = (crop.height.toFloat() * (targetW.toFloat() / crop.width.toFloat())).toInt()
-                .coerceAtLeast(1)
-            val scaled = if (crop.width != targetW) {
-                Bitmap.createScaledBitmap(crop, targetW, targetH, true)
-            } else {
-                crop
-            }
-            if (scaled !== crop) crop.recycle()
-
-            val base64 = GeminiClient.bitmapToBase64(scaled, quality = VISION_ARENA_JPEG_QUALITY)
-            scaled.recycle()
-            return base64
-        } catch (e: Exception) {
-            Log.w(TAG, "CMD: Arena image capture failed: ${e.message}")
-            return null
-        } finally {
-            safeCopy.recycle()
-        }
-    }
-
-    /**
-     * Build arena state section from ArenaDetector detections.
-     * Returns empty string if no detections available.
-     */
-    private fun buildArenaSection(): String {
-        val detections = ArenaDetector.currentDetections
-        if (detections.isEmpty()) return ""
-
-        val items = detections.joinToString(", ") { d ->
-            "${d.className} at (${d.centerX}, ${d.centerY}) conf=${String.format("%.0f", d.confidence * 100)}%"
-        }
-        return "ARENA STATE (enemy troops detected): $items"
-    }
-
-    /**
-     * Resolve a card name from Gemini response to exact deck card name.
+     * Resolve a card name from the engine response to exact deck card name.
      * Handles case mismatches and minor variations.
      */
-    private fun resolveCardName(geminiCard: String): String? {
+    private fun resolveCardName(card: String): String? {
         // Exact match
-        deckCards.find { it.equals(geminiCard, ignoreCase = true) }?.let { return it }
+        deckCards.find { it.equals(card, ignoreCase = true) }?.let { return it }
 
         // Fuzzy match against deck
-        val match = CommandParser.matchCard(geminiCard.lowercase(), deckCards)
+        val match = CommandParser.matchCard(card.lowercase(), deckCards)
         return if (match != null && match.second > 0.6f) match.first else null
     }
 
     /**
-     * Resolve a zone name from Gemini response to a valid ZONE_MAP key.
+     * Resolve a zone name from the engine response to a valid ZONE_MAP key.
      */
-    private fun resolveZoneName(geminiZone: String): String? {
-        val zone = geminiZone.lowercase().trim()
+    private fun resolveZoneName(zoneName: String): String? {
+        val zone = zoneName.lowercase().trim()
         // Direct match
         if (Coordinates.ZONE_MAP.containsKey(zone)) return zone
         // Try with underscores replaced by spaces and vice versa
@@ -566,11 +411,6 @@ Or ONLY if user says wait: {"action":"wait","reasoning":"<15 words max>"}"""
      * Voice commands still work during autopilot (Fast Path overrides).
      */
     fun startAutopilot() {
-        if (BuildConfig.GEMINI_API_KEY.isBlank()) {
-            overlay?.updateStatus("Autopilot needs API key — use 'knight left' etc.")
-            Log.w(TAG, "CMD: Autopilot skipped — no GEMINI_API_KEY")
-            return
-        }
         if (isAutopilot) {
             overlay?.updateStatus("AUTOPILOT already active")
             return
@@ -589,40 +429,26 @@ Or ONLY if user says wait: {"action":"wait","reasoning":"<15 words max>"}"""
                 val hand = HandDetector.currentHand
                 if (hand.filterKeys { it < 4 }.isEmpty()) continue
 
-                // Call Gemini for decision
+                // Local rules engine decision
                 try {
                     isBusy = true
                     val startMs = System.currentTimeMillis()
 
-                    val result = withContext(Dispatchers.IO) {
-                        val systemPrompt = buildSmartPrompt()
-                        val userText = "AUTOPILOT: You MUST play a card NOW from your current hand. " +
-                                "Never return wait — always play something. " +
-                                "Use ARENA STATE and/or the arena screenshot to defend correctly. " +
-                                "Prioritize: 1) Counter enemy threats. 2) Build pushes with synergies from the playbook. " +
-                                "3) Cycle cheap cards (Knight, Archers) when no clear play. Always place cards — never idle."
-
-                        val arenaImg = captureArenaImageBase64()
-                        if (arenaImg != null) {
-                            GeminiClient.chatWithImages(
-                                systemInstruction = systemPrompt,
-                                userText = userText,
-                                images = listOf(arenaImg),
-                                maxTokens = 256,
-                                jsonMode = true
-                            )
-                        } else {
-                            GeminiClient.chat(
-                                systemInstruction = systemPrompt,
-                                userMessage = userText,
-                                maxTokens = 256,
-                                jsonMode = true
-                            )
-                        }
-                    }
+                    val result = LocalRulesEngine.decide(
+                        LocalRulesEngine.Context(
+                            command = "autopilot",
+                            hand = (0..3).mapNotNull { HandDetector.currentHand[it] },
+                            deck = DeckManager.currentDeck,
+                            playbookJson = OpusCoach.cachedPlaybook,
+                            detections = ArenaDetector.currentDetections,
+                            lastPlayedCard = lastPlayedCard,
+                            lastPlayedZone = lastPlayedZone,
+                            autopilot = true
+                        )
+                    ).toJson()
 
                     val elapsed = System.currentTimeMillis() - startMs
-                    val cleanJson = GeminiClient.cleanJsonResponse(result)
+                    val cleanJson = result
                     val json = JsonParser.parseString(cleanJson).asJsonObject
 
                     val action = json.get("action")?.asString ?: "wait"
