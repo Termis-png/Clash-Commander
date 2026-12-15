@@ -38,7 +38,7 @@ It's also an **accessibility tool** — enabling players with motor impairments 
 | **Silero VAD** | Detects when you start/stop speaking | On-device (CPU) |
 | **YOLOv8n-cls** | Identifies which cards are in your hand | On-device (PyTorch Mobile) |
 | **Claude Opus 4.6** | Deep pre-match deck strategy analysis | Cloud (Anthropic API) |
-| **Gemini 3 Flash** | Real-time tactical decisions during gameplay | Cloud (Google AI API) |
+| **Local Rules Engine** | Real-time tactical decisions during gameplay | On-device (offline) |
 
 ## Command Tiers
 
@@ -46,7 +46,7 @@ It's also an **accessibility tool** — enabling players with motor impairments 
 |------|---------|---------|-------------|
 | **Fast Path** | "knight left", "fireball center" | ~170ms | On-device STT + parser + tap injection. No network. |
 | **Queue Path** | "knight left then archers right" | ~170ms + wait | Buffers commands, auto-plays when card cycles into hand. |
-| **Smart Path** | "defend", "follow up", "push right" | ~1.5s | Gemini Flash picks the optimal card using Opus playbook. |
+| **Smart Path** | "defend", "follow up", "push right" | ~instant | Local rules engine picks the card using Opus playbook + arena detections. |
 | **Autopilot** | "autopilot" / "play for me" | ~4s/play | AI plays the entire match. Toggle on/off by saying "autopilot". |
 
 ## Quick Start (Pre-Built APK)
@@ -87,8 +87,8 @@ Once all 6 items show a green checkmark, the **LAUNCH COMMANDER** button at the 
 |---------|---------------|---------|
 | **Fast Path** (direct card commands) | Yes | "knight left", "archers right", "fireball center" |
 | **Queue Path** (chained commands) | Yes | "knight left then archers right" |
-| **Smart Path** (AI tactical decisions) | No — needs Gemini API key | "defend", "push right" |
-| **Autopilot** (full AI play) | No — needs Gemini API key | "autopilot", "play for me" |
+| **Smart Path** (tactical decisions) | Yes — local rules engine | "defend", "push right" |
+| **Autopilot** (full auto play) | Yes — local rules engine | "autopilot", "play for me" |
 | **Strategy Analysis** | No — needs Anthropic API key | Pre-match deck analysis |
 
 > **Fast Path and Queue Path cover most gameplay.** You tell the app which card to play and where — it handles the tapping. No API keys required.
@@ -129,10 +129,9 @@ cp local.properties.example local.properties
 Edit `local.properties`:
 ```properties
 ANTHROPIC_API_KEY=sk-ant-...    # For deck strategy analysis (Claude Opus)
-GEMINI_API_KEY=AIza...          # For Smart Path + Autopilot (Gemini Flash)
 ```
 
-> Without keys, the app still works — Fast Path and Queue Path are fully on-device. Smart Path and Autopilot will show a friendly message asking for keys.
+> Without keys, the app still works — Fast Path, Queue Path, Smart Path and Autopilot are fully on-device. Keys only enable the optional Opus strategy analysis and Roboflow arena detection.
 
 ### 3. Build and Install
 
@@ -151,8 +150,8 @@ Microphone -> Silero VAD -> Zipformer STT -> Command Parser -> Router
                               +------------------+----------------+--------+
                               |                  |                |        |
                           FAST PATH         QUEUE PATH      SMART PATH  AUTOPILOT
-                          (on-device)       (on-device)     (Gemini)    (Gemini)
-                           ~170ms          ~170ms+wait       ~1.5s      ~4s/play
+                          (on-device)       (on-device)    (on-device)  (on-device)
+                           ~170ms          ~170ms+wait      instant      ~4s/play
                               |                  |                |        |
                               +------------------+----------------+--------+
                                                   |
@@ -162,7 +161,7 @@ Microphone -> Silero VAD -> Zipformer STT -> Command Parser -> Router
                                            Clash Royale
 ```
 
-**Pre-match:** Claude Opus 4.6 analyzes your deck and generates a strategic playbook (defense table, synergies, placement defaults). This playbook is injected into every Gemini Flash call as context.
+**Pre-match:** Claude Opus 4.6 analyzes your deck and generates a strategic playbook (defense table, synergies, placement defaults). This playbook feeds the on-device rules engine that makes real-time decisions.
 
 **During match:** YOLOv8n-cls scans your hand at 5 FPS to identify which cards are available. The command router picks the fastest execution path for each voice command.
 
@@ -218,7 +217,7 @@ Say **"[card] [zone]"** to play a card. For example: **"knight left"**, **"fireb
 - **UI:** Jetpack Compose (Material 3) with Clash Royale-themed design system
 - **STT:** sherpa-onnx with Zipformer Transducer (int8) + Silero VAD + hotword biasing
 - **Hand Detection:** YOLOv8n-cls (103 card classes, 98.1% val accuracy, ~3ms inference)
-- **Strategy:** Claude Opus 4.6 (pre-match) + Gemini 3 Flash (real-time)
+- **Strategy:** Claude Opus 4.6 (pre-match) + local rules engine (real-time, offline)
 - **Input Injection:** Android AccessibilityService with touch-state gating
 - **Screen Capture:** MediaProjection API
 
@@ -246,9 +245,9 @@ app/src/main/java/com/yoyostudios/clashcompanion/
 │   ├── CommandRouter.kt         # Five-tier routing + Autopilot
 │   └── CommandParser.kt        # Fuzzy matching + alias resolution
 ├── strategy/
-│   └── OpusCoach.kt            # Claude Opus deck analysis
+│   ├── OpusCoach.kt            # Claude Opus deck analysis
+│   └── LocalRulesEngine.kt     # Offline Smart Path / Autopilot decisions
 ├── api/
-│   ├── GeminiClient.kt          # Gemini 3 Flash API
 │   ├── AnthropicClient.kt      # Claude API wrapper
 │   └── RoboflowClient.kt      # Roboflow vision API
 ├── deck/
