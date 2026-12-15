@@ -8,11 +8,11 @@ import java.io.File
 
 /**
  * Pre-match deck analyzer using Claude Opus.
- * Generates a strategic playbook JSON that Gemini Flash uses during gameplay (M8).
+ * Generates a strategic playbook JSON that the local rules engine uses during gameplay.
  *
  * Coach + Player architecture:
  *   Opus (this) = Coach: deep analysis once per deck load, 15-30s
- *   Gemini Flash (M8) = Player: real-time decisions using this playbook, <500ms
+ *   LocalRulesEngine = Player: real-time decisions using this playbook, on-device
  */
 object OpusCoach {
 
