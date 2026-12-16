@@ -107,8 +107,10 @@ object ArenaDetector {
 
                 try {
                     val newDetections = if (useLocal) {
-                        // On-device: red health bars, reference coordinates.
-                        val found = LocalArenaDetector.detect(safeCopy)
+                        // On-device: YOLO card identification when the model
+                        // is ready, red health bars until then / on failure.
+                        val found = YoloArenaDetector.detect(safeCopy)
+                            ?: LocalArenaDetector.detect(safeCopy)
                         safeCopy.recycle()
                         found
                     } else {
