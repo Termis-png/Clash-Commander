@@ -215,12 +215,13 @@ class OverlayManager(private val context: Context) {
             updateStatus("Scanning hand (ML classifier)")
         }
 
-        // Start arena detection if Roboflow API key is configured
-        if (BuildConfig.ROBOFLOW_API_KEY.isNotBlank() && !ArenaDetector.isPolling) {
+        // Start arena vision: local red-bar detection on-device,
+        // or Roboflow if an API key happens to be configured.
+        if (!ArenaDetector.isPolling) {
             ArenaDetector.startPolling { detections ->
                 handler.post { CommandRouter.checkRules(detections) }
             }
-            Log.i(TAG, "ARENA: Started Roboflow polling")
+            Log.i(TAG, "ARENA: Started arena vision")
         }
 
         // Start periodic queue check (every 2s) for elixir retry
