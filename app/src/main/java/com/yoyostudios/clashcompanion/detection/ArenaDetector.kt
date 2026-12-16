@@ -3,6 +3,7 @@ package com.yoyostudios.clashcompanion.detection
 import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
+import com.yoyostudios.clashcompanion.BuildConfig
 import com.yoyostudios.clashcompanion.api.RoboflowClient
 import com.yoyostudios.clashcompanion.capture.ScreenCaptureService
 import com.yoyostudios.clashcompanion.util.Coordinates
@@ -10,10 +11,13 @@ import kotlinx.coroutines.*
 import java.io.ByteArrayOutputStream
 
 /**
- * Background arena detection using Roboflow hosted inference API.
+ * Background arena detection.
  *
- * Polls the arena at ~1-2 FPS, sends cropped screenshots to Roboflow,
- * and maintains a cache of detected enemy troops with positions.
+ * With a Roboflow API key configured, polls the hosted inference API at
+ * ~1-2 FPS. Without a key (the normal case), runs LocalArenaDetector
+ * on-device instead: enemy troops are found by their red health bars,
+ * no key and no network. Either way it maintains a cache of detected
+ * enemy troops with positions.
  *
  * Used by:
  *  - CommandRouter.checkRules() — conditional rule triggers
@@ -26,6 +30,9 @@ object ArenaDetector {
 
     /** Polling interval between Roboflow API calls */
     private const val POLL_INTERVAL_MS = 800L
+
+    /** Local red-bar scan interval (cheap, on-device) */
+    private const val LOCAL_POLL_INTERVAL_MS = 300L
 
     /** Maximum age of a detection before pruning (3 seconds) */
     private const val DETECTION_MAX_AGE_MS = 3000L
@@ -72,7 +79,12 @@ object ArenaDetector {
         }
 
         isPolling = true
-        Log.i(TAG, "ARENA: Starting Roboflow polling at ~${1000 / POLL_INTERVAL_MS} FPS")
+        val useLocal = BuildConfig.ROBOFLOW_API_KEY.isBlank()
+        Log.i(
+            TAG,
+            if (useLocal) "ARENA: Starting local red-bar vision (no API key)"
+            else "ARENA: Starting Roboflow polling at ~${1000 / POLL_INTERVAL_MS} FPS"
+        )
 
         pollJob = scope.launch {
             var consecutiveErrors = 0
@@ -94,37 +106,44 @@ object ArenaDetector {
                 if (safeCopy == null) { delay(POLL_INTERVAL_MS); continue }
 
                 try {
-                    // Crop arena region (exclude card hand at bottom and top UI bar)
-                    val arenaCrop = cropArena(safeCopy)
-                    safeCopy.recycle()
+                    val newDetections = if (useLocal) {
+                        // On-device: red health bars, reference coordinates.
+                        val found = LocalArenaDetector.detect(safeCopy)
+                        safeCopy.recycle()
+                        found
+                    } else {
+                        // Crop arena region (exclude card hand at bottom and top UI bar)
+                        val arenaCrop = cropArena(safeCopy)
+                        safeCopy.recycle()
 
-                    if (arenaCrop == null) {
-                        delay(POLL_INTERVAL_MS)
-                        continue
+                        if (arenaCrop == null) {
+                            delay(POLL_INTERVAL_MS)
+                            continue
+                        }
+
+                        // Convert to base64 JPEG
+                        val base64 = bitmapToBase64(arenaCrop)
+                        arenaCrop.recycle()
+
+                        // Call Roboflow API
+                        val roboDetections = RoboflowClient.detect(base64)
+
+                        // Convert to our Detection format with screen-space coordinates
+                        // Roboflow returns coordinates relative to the cropped image.
+                        // Add ARENA_CROP_TOP offset to map back to full-screen coordinates.
+                        roboDetections.map { d ->
+                            Detection(
+                                className = d.className,
+                                confidence = d.confidence,
+                                centerX = d.centerX, // Already in crop coords, Roboflow uses original image size
+                                centerY = d.centerY + Coordinates.ARENA_CROP_TOP,
+                                width = d.width,
+                                height = d.height
+                            )
+                        }
                     }
-
-                    // Convert to base64 JPEG
-                    val base64 = bitmapToBase64(arenaCrop)
-                    arenaCrop.recycle()
-
-                    // Call Roboflow API
-                    val roboDetections = RoboflowClient.detect(base64)
 
                     consecutiveErrors = 0
-
-                    // Convert to our Detection format with screen-space coordinates
-                    // Roboflow returns coordinates relative to the cropped image.
-                    // Add ARENA_CROP_TOP offset to map back to full-screen coordinates.
-                    val newDetections = roboDetections.map { d ->
-                        Detection(
-                            className = d.className,
-                            confidence = d.confidence,
-                            centerX = d.centerX, // Already in crop coords, Roboflow uses original image size
-                            centerY = d.centerY + Coordinates.ARENA_CROP_TOP,
-                            width = d.width,
-                            height = d.height
-                        )
-                    }
 
                     // Merge with previous detections: keep old ones that are still fresh
                     val now = System.currentTimeMillis()
@@ -161,7 +180,7 @@ object ArenaDetector {
                     }
                 }
 
-                delay(POLL_INTERVAL_MS)
+                delay(if (useLocal) LOCAL_POLL_INTERVAL_MS else POLL_INTERVAL_MS)
             }
         }
     }
