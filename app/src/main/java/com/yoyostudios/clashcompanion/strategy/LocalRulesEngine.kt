@@ -3,6 +3,7 @@ package com.yoyostudios.clashcompanion.strategy
 import com.google.gson.JsonParser
 import com.yoyostudios.clashcompanion.deck.DeckManager
 import com.yoyostudios.clashcompanion.detection.ArenaDetector
+import com.yoyostudios.clashcompanion.util.CardAliases
 
 /**
  * Local, offline replacement for the Gemini Smart Path / Autopilot decisions.
@@ -49,7 +50,8 @@ object LocalRulesEngine {
         val detections: List<ArenaDetector.Detection> = emptyList(),
         val lastPlayedCard: String? = null,
         val lastPlayedZone: String? = null,
-        val autopilot: Boolean = false
+        val autopilot: Boolean = false,
+        val elixir: Float? = null   // ElixirTracker estimate, null = unknown
     )
 
     // ── Card knowledge (generic fallback, deck-independent) ─────────────
@@ -155,13 +157,29 @@ object LocalRulesEngine {
     // ── Plays ────────────────────────────────────────────────────────────
 
     private fun defend(ctx: Context, hand: List<String>): Decision {
-        val threat = ctx.detections.maxByOrNull { it.centerY }  // closest to our towers
+        val threat = ctx.detections.maxByOrNull { threatScore(it) }
         val lane = threat?.let { if (it.centerX < 540) "left" else "right" }
         val urgent = threat != null && threat.centerY > 950     // already on our side
 
-        val counter = playbookCounter(ctx, hand, threat?.className)
-            ?: genericCounter(hand, threat?.className)
-            ?: bestDefensiveCard(ctx, hand, threat?.className)
+        // A cluster of enemy troops can be worth a spell more than
+        // any single counter.
+        spellValuePlay(ctx, hand)?.let { return it }
+
+        val candidates = listOfNotNull(
+            playbookCounter(ctx, hand, threat?.className),
+            genericCounter(hand, threat?.className),
+            bestDefensiveCard(ctx, hand, threat?.className)
+        ).distinct()
+        // Prefer a counter we can actually afford. For an explicit voice
+        // command, play the best counter anyway — the player sees the
+        // real elixir bar and asked for defense. Autopilot waits instead
+        // of tapping a card that will not play.
+        val counter = candidates.firstOrNull { affordable(ctx, it) }
+            ?: if (ctx.autopilot) {
+                return Decision("wait", reasoning = "No affordable counter yet")
+            } else {
+                candidates.first()
+            }
 
         val zone = when {
             isBuilding(ctx, counter) -> "center"                // pull the threat
@@ -178,7 +196,10 @@ object LocalRulesEngine {
     }
 
     private fun push(ctx: Context, hand: List<String>, lane: String): Decision {
-        val card = firstInHand(hand, WIN_CONDITIONS)
+        val payable = hand.filter { affordable(ctx, it) }
+        val card = firstInHand(payable, WIN_CONDITIONS)
+            ?: firstInHand(payable, SUPPORT_RANGED)
+            ?: firstInHand(hand, WIN_CONDITIONS)
             ?: firstInHand(hand, SUPPORT_RANGED)
             ?: cheapestNonSpell(ctx, hand)
             ?: cheapest(ctx, hand)
@@ -191,7 +212,10 @@ object LocalRulesEngine {
             ctx.lastPlayedZone?.contains("right") == true -> "right"
             else -> "left"
         }
-        val card = playbookSynergy(ctx, hand)
+        val payable = hand.filter { affordable(ctx, it) }
+        val card = playbookSynergy(ctx, hand)?.takeIf { affordable(ctx, it) }
+            ?: firstInHand(payable, SUPPORT_RANGED)
+            ?: playbookSynergy(ctx, hand)
             ?: firstInHand(hand, SUPPORT_RANGED)
             ?: cheapestNonSpell(ctx, hand)
             ?: cheapest(ctx, hand)
@@ -210,22 +234,43 @@ object LocalRulesEngine {
     }
 
     private fun autopilot(ctx: Context, hand: List<String>): Decision {
-        // Same priorities the Gemini autopilot prompt used:
-        // 1) counter threats, 2) build pushes, 3) cycle cheap cards.
-        val threat = ctx.detections.maxByOrNull { it.centerY }
+        // Priorities: 1) counter threats, 2) build pushes,
+        // 3) cycle only to avoid leaking elixir. Unlike the old Gemini
+        // prompt, waiting is a real option when elixir is known.
+        val threat = ctx.detections.maxByOrNull { threatScore(it) }
         if (threat != null && threat.centerY > 800) return defend(ctx, hand)
 
+        val elixir = ctx.elixir
         val win = firstInHand(hand, WIN_CONDITIONS)
-        if (win != null) {
-            val lane = if (ctx.lastPlayedZone?.contains("right") == true) "right" else "left"
+        val lane = if (ctx.lastPlayedZone?.contains("right") == true) "right" else "left"
+
+        // Push when the win condition plus support behind it is payable,
+        // or when elixir is about to leak at the cap.
+        if (win != null && affordable(ctx, win) &&
+            (elixir == null || elixir >= costOf(ctx, win) + 2 || elixir >= 9f)
+        ) {
             return Decision("play", win, "behind_$lane", "Autopilot push with $win")
         }
+        // Patience: low elixir and no threat — build up instead of
+        // cycling a card we will want in ten seconds.
+        if (elixir != null && elixir < 5f) {
+            return Decision("wait", reasoning = "Building elixir (${elixir.toInt()})")
+        }
         val support = firstInHand(hand, SUPPORT_RANGED)
-        if (support != null) {
+        if (support != null && affordable(ctx, support) &&
+            (elixir == null || elixir >= 6f)
+        ) {
             return Decision("play", support, "behind_left", "Autopilot support $support")
         }
-        val cycle = cheapestNonSpell(ctx, hand) ?: cheapest(ctx, hand)
-        return Decision("play", cycle, "back_center", "Autopilot cycle $cycle")
+        // Cycle only to avoid leaking (or when elixir is unknown,
+        // keeping the old always-play behavior).
+        if (elixir == null || elixir >= 8f) {
+            val cycle = cheapestNonSpell(ctx, hand) ?: cheapest(ctx, hand)
+            if (affordable(ctx, cycle)) {
+                return Decision("play", cycle, "back_center", "Autopilot cycle $cycle")
+            }
+        }
+        return Decision("wait", reasoning = "Holding for a better play")
     }
 
     // ── Card selection helpers ───────────────────────────────────────────
@@ -321,7 +366,86 @@ object LocalRulesEngine {
             .minByOrNull { elixirOf(ctx, it) }
 
     private fun elixirOf(ctx: Context, card: String): Int =
-        ctx.deck.firstOrNull { normalize(it.name) == normalize(card) }?.elixir ?: 3
+        ctx.deck.firstOrNull { normalize(it.name) == normalize(card) }?.elixir
+            ?: CardAliases.CARD_ELIXIR[card] ?: 3
+
+    private fun costOf(ctx: Context, card: String): Int = elixirOf(ctx, card)
+
+    /** True when the card fits the estimated elixir (or it is unknown). */
+    private fun affordable(ctx: Context, card: String): Boolean {
+        val elixir = ctx.elixir ?: return true
+        return costOf(ctx, card) <= elixir
+    }
+
+    /**
+     * How dangerous a detection is: proximity to our towers dominates,
+     * win conditions outrank support troops at the same depth.
+     */
+    private fun threatScore(d: ArenaDetector.Detection): Int {
+        var score = d.centerY
+        val name = normalize(d.className)
+        if (WIN_CONDITIONS.any { normalize(it) == name }) score += 300
+        if (SWARM.any { normalize(it) == name }) score += 50
+        return score
+    }
+
+    private fun enemyCost(className: String): Int {
+        val name = normalize(className)
+        return CardAliases.CARD_ELIXIR.entries
+            .firstOrNull { normalize(it.key) == name }?.value ?: 3
+    }
+
+    /** Zone key nearest to an arena point, for spell placement. */
+    private fun zoneForPoint(x: Int, y: Int): String {
+        val lane = if (x < 540) "left" else "right"
+        return when {
+            y > 950 -> "front_$lane"
+            y > 650 -> "center"
+            else -> "${lane}_bridge"
+        }
+    }
+
+    /**
+     * Spell value check: if enemy troops cluster tightly enough that a
+     * spell trades up in elixir, play it on the cluster.
+     */
+    private fun spellValuePlay(ctx: Context, hand: List<String>): Decision? {
+        if (ctx.detections.size < 2) return null
+        var bestCluster: List<ArenaDetector.Detection> = emptyList()
+        for (anchor in ctx.detections) {
+            val cluster = ctx.detections.filter {
+                kotlin.math.abs(it.centerX - anchor.centerX) <= 220 &&
+                    kotlin.math.abs(it.centerY - anchor.centerY) <= 220
+            }
+            if (cluster.size > bestCluster.size) bestCluster = cluster
+        }
+        if (bestCluster.size < 2) return null
+        val value = bestCluster.sumOf { enemyCost(it.className) }
+        val cx = bestCluster.map { it.centerX }.average().toInt()
+        val cy = bestCluster.map { it.centerY }.average().toInt()
+
+        val bigSpell = firstInHand(
+            hand, listOf("Fireball", "Poison", "Lightning", "Rocket")
+        )
+        if (bigSpell != null && affordable(ctx, bigSpell) &&
+            value >= costOf(ctx, bigSpell) + 3
+        ) {
+            return Decision(
+                "play", bigSpell, zoneForPoint(cx, cy),
+                "$bigSpell value: $value elixir clustered"
+            )
+        }
+        val smallSpell = firstInHand(hand, SMALL_SPELLS)
+        if (smallSpell != null && affordable(ctx, smallSpell) &&
+            value >= costOf(ctx, smallSpell) + 2
+        ) {
+            return Decision(
+                "play", smallSpell, zoneForPoint(cx, cy),
+                "$smallSpell value: $value elixir clustered"
+            )
+        }
+        return null
+    }
 
     private val BUILDINGS = listOf(
         "Cannon", "Tesla", "Inferno Tower", "Bomb Tower", "Tombstone",

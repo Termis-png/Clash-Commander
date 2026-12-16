@@ -10,8 +10,10 @@ import com.yoyostudios.clashcompanion.deck.DeckManager
 import com.yoyostudios.clashcompanion.detection.ArenaDetector
 import com.yoyostudios.clashcompanion.detection.HandDetector
 import com.yoyostudios.clashcompanion.overlay.OverlayManager
+import com.yoyostudios.clashcompanion.strategy.ElixirTracker
 import com.yoyostudios.clashcompanion.strategy.LocalRulesEngine
 import com.yoyostudios.clashcompanion.strategy.OpusCoach
+import com.yoyostudios.clashcompanion.util.CardAliases
 import com.yoyostudios.clashcompanion.util.Coordinates
 import kotlinx.coroutines.*
 
@@ -60,8 +62,8 @@ object CommandRouter {
 
     private var autopilotJob: Job? = null
 
-    /** Autopilot decision interval in milliseconds */
-    private const val AUTOPILOT_INTERVAL_MS = 4000L
+    /** Autopilot decision interval in milliseconds (local decisions are instant) */
+    private const val AUTOPILOT_INTERVAL_MS = 2000L
 
     /** Commands that toggle autopilot ON */
     private val AUTOPILOT_ON_COMMANDS = setOf(
@@ -287,7 +289,8 @@ object CommandRouter {
                         playbookJson = OpusCoach.cachedPlaybook,
                         detections = ArenaDetector.currentDetections,
                         lastPlayedCard = lastPlayedCard,
-                        lastPlayedZone = lastPlayedZone
+                        lastPlayedZone = lastPlayedZone,
+                        elixir = ElixirTracker.estimate()
                     )
                 ).toJson()
 
@@ -416,6 +419,7 @@ object CommandRouter {
             return
         }
         isAutopilot = true
+        ElixirTracker.ensureActive()
         overlay?.updateStatus("AUTOPILOT: AI is playing!")
         overlay?.setAutopilotActive(true)
         Log.i(TAG, "CMD: Autopilot STARTED")
@@ -443,7 +447,8 @@ object CommandRouter {
                             detections = ArenaDetector.currentDetections,
                             lastPlayedCard = lastPlayedCard,
                             lastPlayedZone = lastPlayedZone,
-                            autopilot = true
+                            autopilot = true,
+                            elixir = ElixirTracker.estimate()
                         )
                     ).toJson()
 
@@ -910,6 +915,7 @@ object CommandRouter {
         lastPlayedCard = card
         lastPlayedZone = zone
         lastPlayedTimeMs = System.currentTimeMillis()
+        ElixirTracker.onCardPlayed(CardAliases.CARD_ELIXIR[card] ?: 3)
 
         // Make overlay transparent to touches so dispatchGesture doesn't hit overlay
         overlay?.setPassthrough(true)
