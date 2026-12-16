@@ -215,8 +215,10 @@ class OverlayManager(private val context: Context) {
             updateStatus("Scanning hand (ML classifier)")
         }
 
-        // Start arena vision: local red-bar detection on-device,
-        // or Roboflow if an API key happens to be configured.
+        // Start arena vision: YOLO card identification on-device
+        // (model downloads once), red-bar fallback, or Roboflow if an
+        // API key happens to be configured.
+        com.yoyostudios.clashcompanion.detection.YoloArenaDetector.init(context)
         if (!ArenaDetector.isPolling) {
             ArenaDetector.startPolling { detections ->
                 handler.post { CommandRouter.checkRules(detections) }
