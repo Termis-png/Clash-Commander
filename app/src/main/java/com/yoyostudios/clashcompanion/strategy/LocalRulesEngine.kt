@@ -90,6 +90,13 @@ object LocalRulesEngine {
         "Arrows", "The Log", "Zap", "Snowball", "Barbarian Barrel", "Royal Delivery"
     )
 
+    /** Dependable defensive troops, best first, for unknown threats. */
+    private val SOLID_DEFENDERS = listOf(
+        "Knight", "Valkyrie", "Musketeer", "Mini P.E.K.K.A", "Archers",
+        "Mega Minion", "Dark Prince", "Bowler", "Baby Dragon", "Ice Golem",
+        "Minions", "Electro Wizard", "Wizard", "Guards", "Goblin Gang"
+    )
+
     /** Generic counters, used only when the playbook has no entry. */
     private val GENERIC_COUNTERS: Map<String, List<String>> = mapOf(
         "hog rider" to listOf("Cannon", "Tesla", "Tombstone", "Mini P.E.K.K.A", "Knight", "Skeletons", "Ice Golem", "Tornado"),
@@ -230,8 +237,12 @@ object LocalRulesEngine {
         // A threat already on our side beats starting a push.
         val threat = ctx.detections.maxByOrNull { it.centerY }
         if (threat != null && threat.centerY > 950) return defend(ctx, hand)
-        return push(ctx, hand, "left")
+        return push(ctx, hand, nextLane(ctx))
     }
+
+    /** Alternate push lanes instead of hammering the same tower. */
+    private fun nextLane(ctx: Context): String =
+        if (ctx.lastPlayedZone?.contains("left") == true) "right" else "left"
 
     private fun autopilot(ctx: Context, hand: List<String>): Decision {
         // Priorities: 1) counter threats, 2) build pushes,
@@ -242,7 +253,7 @@ object LocalRulesEngine {
 
         val elixir = ctx.elixir
         val win = firstInHand(hand, WIN_CONDITIONS)
-        val lane = if (ctx.lastPlayedZone?.contains("right") == true) "right" else "left"
+        val lane = nextLane(ctx)
 
         // Push when the win condition plus support behind it is payable,
         // or when elixir is about to leak at the cap.
@@ -260,7 +271,7 @@ object LocalRulesEngine {
         if (support != null && affordable(ctx, support) &&
             (elixir == null || elixir >= 6f)
         ) {
-            return Decision("play", support, "behind_left", "Autopilot support $support")
+            return Decision("play", support, "behind_$lane", "Autopilot support $support")
         }
         // Cycle only to avoid leaking (or when elixir is unknown,
         // keeping the old always-play behavior).
@@ -289,9 +300,22 @@ object LocalRulesEngine {
         ) {
             firstInHand(hand, AIR_DEFENSE)?.let { return it }
         }
+        // Generic vision (red bars, no card identity): a crowd of bars
+        // on our side means splash or a small spell, not a single troop.
+        val crowd = ctx.detections.count { it.centerY > 800 }
+        val wideCluster = ctx.detections.any { it.width >= 180 && it.centerY > 800 }
+        if (crowd >= 3 || wideCluster) {
+            firstInHand(hand, SPLASH)?.let { return it }
+            firstInHand(hand, SMALL_SPELLS)?.let { return it }
+        }
+
         // Buildings pull ground win conditions.
         val building = hand.firstOrNull { isBuilding(ctx, it) }
         if (building != null) return building
+
+        // A solid defender beats the cheapest troop: Skeletons in the
+        // middle just die, Knight/Musketeer actually stop a push.
+        firstInHand(hand, SOLID_DEFENDERS)?.let { return it }
 
         // Otherwise: cheapest troop that is not our win condition or a spell.
         val troops = hand.filter {
@@ -437,6 +461,7 @@ object LocalRulesEngine {
         }
         val smallSpell = firstInHand(hand, SMALL_SPELLS)
         if (smallSpell != null && affordable(ctx, smallSpell) &&
+            bestCluster.size >= 3 &&
             value >= costOf(ctx, smallSpell) + 2
         ) {
             return Decision(
