@@ -80,5 +80,5 @@ dependencies {
     implementation("org.pytorch:pytorch_android_lite:2.1.0")
 
     // ONNX Runtime for on-device arena troop detection (YOLOv8)
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
 }
