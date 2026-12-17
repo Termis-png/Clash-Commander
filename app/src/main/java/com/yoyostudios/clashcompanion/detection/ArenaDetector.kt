@@ -31,8 +31,8 @@ object ArenaDetector {
     /** Polling interval between Roboflow API calls */
     private const val POLL_INTERVAL_MS = 800L
 
-    /** Local red-bar scan interval (cheap, on-device) */
-    private const val LOCAL_POLL_INTERVAL_MS = 300L
+    /** Local vision interval (YOLO inference is the expensive part) */
+    private const val LOCAL_POLL_INTERVAL_MS = 600L
 
     /** Maximum age of a detection before pruning (3 seconds) */
     private const val DETECTION_MAX_AGE_MS = 3000L
@@ -169,10 +169,10 @@ object ArenaDetector {
                     }
 
                     onDetectionsChanged?.invoke(merged)
-                } catch (e: Exception) {
-                    safeCopy.recycle()
+                } catch (t: Throwable) {
+                    try { safeCopy.recycle() } catch (_: Throwable) {}
                     consecutiveErrors++
-                    Log.w(TAG, "ARENA: Poll error ($consecutiveErrors): ${e.message}")
+                    Log.w(TAG, "ARENA: Poll error ($consecutiveErrors): ${t.message}")
 
                     // Back off on repeated errors
                     if (consecutiveErrors > 5) {

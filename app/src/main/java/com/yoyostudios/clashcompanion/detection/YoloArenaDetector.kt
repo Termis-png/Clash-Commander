@@ -54,21 +54,33 @@ object YoloArenaDetector {
     private var session: OrtSession? = null
     private var env: OrtEnvironment? = null
 
-    val isReady: Boolean get() = session != null
+    /** Set after any failure: never retry a crashing native path. */
+    @Volatile
+    private var disabled = false
 
-    /** Load the model if present; otherwise download it in the background. */
-    fun init(context: Context) {
-        if (session != null) return
+    val isReady: Boolean get() = session != null && !disabled
+
+    /**
+     * Load the model if present; otherwise download it in the background.
+     * Any failure — including native library errors, which are Errors,
+     * not Exceptions — disables YOLO and leaves red-bar vision in charge.
+     * This must never take the app down.
+     */
+    fun init(context: Context, onStatus: ((String) -> Unit)? = null) {
+        if (session != null || disabled) return
         val file = File(context.filesDir, MODEL_FILE)
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 if (!file.exists() || sha256(file) != MODEL_SHA256) {
                     Log.i(TAG, "YOLO: downloading arena model (13.7 MB, one time)")
+                    onStatus?.invoke("Baixando modelo de visão (13,7 MB)...")
                     download(file)
                 }
                 if (sha256(file) != MODEL_SHA256) {
                     Log.e(TAG, "YOLO: model checksum mismatch, staying on red-bar vision")
                     file.delete()
+                    disabled = true
+                    onStatus?.invoke("Modelo falhou, visão simples ativa")
                     return@launch
                 }
                 val environment = OrtEnvironment.getEnvironment()
@@ -78,8 +90,12 @@ object YoloArenaDetector {
                 session = environment.createSession(file.absolutePath, options)
                 env = environment
                 Log.i(TAG, "YOLO: arena model ready")
-            } catch (e: Exception) {
-                Log.w(TAG, "YOLO: model unavailable (${e.message}), red-bar vision stays")
+                onStatus?.invoke("Visão com identificação de cartas ativa")
+            } catch (t: Throwable) {
+                disabled = true
+                session = null
+                Log.w(TAG, "YOLO: model unavailable (${t.message}), red-bar vision stays")
+                onStatus?.invoke("Modelo falhou, visão simples ativa")
             }
         }
     }
@@ -116,6 +132,7 @@ object YoloArenaDetector {
      * Returns null when the model is not ready yet (caller falls back).
      */
     fun detect(frame: Bitmap): List<ArenaDetector.Detection>? {
+        if (disabled) return null
         val ortSession = session ?: return null
         val environment = env ?: return null
         return try {
@@ -128,8 +145,12 @@ object YoloArenaDetector {
                     decode(output, frame.width, frame.height, scale, padX, padY)
                 }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "YOLO: inference failed (${e.message})")
+        } catch (t: Throwable) {
+            // Native inference failure: disable YOLO for this session,
+            // red-bar vision takes over, app keeps running.
+            disabled = true
+            session = null
+            Log.w(TAG, "YOLO: inference failed (${t.message}), disabled")
             null
         }
     }

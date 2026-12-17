@@ -218,7 +218,9 @@ class OverlayManager(private val context: Context) {
         // Start arena vision: YOLO card identification on-device
         // (model downloads once), red-bar fallback, or Roboflow if an
         // API key happens to be configured.
-        com.yoyostudios.clashcompanion.detection.YoloArenaDetector.init(context)
+        com.yoyostudios.clashcompanion.detection.YoloArenaDetector.init(context) { status ->
+            handler.post { updateStatus(status) }
+        }
         if (!ArenaDetector.isPolling) {
             ArenaDetector.startPolling { detections ->
                 handler.post { CommandRouter.checkRules(detections) }
