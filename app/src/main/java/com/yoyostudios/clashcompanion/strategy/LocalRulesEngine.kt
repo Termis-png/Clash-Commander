@@ -90,6 +90,18 @@ object LocalRulesEngine {
         "Arrows", "The Log", "Zap", "Snowball", "Barbarian Barrel", "Royal Delivery"
     )
 
+    /** Threats worth an Inferno Tower. */
+    private val BIG_TANKS = listOf(
+        "Giant", "Golem", "Balloon", "Royal Giant", "Electro Giant",
+        "Goblin Giant", "P.E.K.K.A", "Mega Knight", "Lava Hound",
+        "Elixir Golem", "Hog Rider", "Ram Rider", "Battle Ram"
+    )
+
+    /** True when this deck attacks with Goblin Barrel. */
+    private fun isBarrelDeck(ctx: Context, hand: List<String>): Boolean =
+        ctx.deck.any { normalize(it.name) == "goblin barrel" } ||
+            hand.any { normalize(it) == "goblin barrel" }
+
     /** Dependable defensive troops, best first, for unknown threats. */
     private val SOLID_DEFENDERS = listOf(
         "Knight", "Valkyrie", "Musketeer", "Mini P.E.K.K.A", "Archers",
@@ -204,6 +216,12 @@ object LocalRulesEngine {
 
     private fun push(ctx: Context, hand: List<String>, lane: String): Decision {
         val payable = hand.filter { affordable(ctx, it) }
+        // Barrel decks attack with the barrel straight on the tower.
+        if (isBarrelDeck(ctx, hand)) {
+            firstInHand(payable, listOf("Goblin Barrel"))?.let {
+                return Decision("play", it, "$lane tower", "Barrel on the $lane tower")
+            }
+        }
         val card = firstInHand(payable, WIN_CONDITIONS)
             ?: firstInHand(payable, SUPPORT_RANGED)
             ?: firstInHand(hand, WIN_CONDITIONS)
@@ -254,6 +272,29 @@ object LocalRulesEngine {
         val elixir = ctx.elixir
         val win = firstInHand(hand, WIN_CONDITIONS)
         val lane = nextLane(ctx)
+
+        // Barrel mode: the barrel is the attack. With plenty of elixir,
+        // bait the opponent's small spell first (Princess / Goblin Gang);
+        // otherwise barrel the tower while keeping elixir to defend.
+        if (isBarrelDeck(ctx, hand)) {
+            val barrel = firstInHand(hand, listOf("Goblin Barrel"))
+            if (barrel != null && affordable(ctx, barrel)) {
+                val bait = firstInHand(hand, listOf("Princess", "Goblin Gang"))
+                if (bait != null && elixir != null && elixir >= 9f) {
+                    return Decision(
+                        "play", bait, "behind_$lane",
+                        "Bait spell before barrel with $bait"
+                    )
+                }
+                if (elixir == null || elixir >= 7f) {
+                    return Decision(
+                        "play", barrel, "$lane tower",
+                        "Barrel on the $lane tower"
+                    )
+                }
+                return Decision("wait", reasoning = "Holding barrel, building elixir")
+            }
+        }
 
         // Push when the win condition plus support behind it is payable,
         // or when elixir is about to leak at the cap.
@@ -309,9 +350,14 @@ object LocalRulesEngine {
             firstInHand(hand, SMALL_SPELLS)?.let { return it }
         }
 
-        // Buildings pull ground win conditions.
+        // Buildings pull ground win conditions. Inferno Tower is a
+        // reserve for big tanks — wasting it on a small push loses it
+        // for the Giant/Balloon that actually needs it.
         val building = hand.firstOrNull { isBuilding(ctx, it) }
-        if (building != null) return building
+        if (building != null) {
+            val isInferno = normalize(building) == "inferno tower"
+            if (!isInferno || BIG_TANKS.any { normalize(it) == t }) return building
+        }
 
         // A solid defender beats the cheapest troop: Skeletons in the
         // middle just die, Knight/Musketeer actually stop a push.
