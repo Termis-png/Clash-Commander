@@ -49,14 +49,21 @@ object YoloArenaDetector {
             "666c34c1c3becb48a0f75159b4e9895d3571b084/towerlogic/models/field_detector.onnx"
     private const val MODEL_SHA256 =
         "eae172ec8e9469db9ddc266613cdc71febdcf88c39f217ced05e73a4d43e1748"
+    private const val MODEL_SIZE = 13661335L
 
     @Volatile
     private var session: OrtSession? = null
     private var env: OrtEnvironment? = null
 
-    /** Set after any failure: never retry a crashing native path. */
+    /** Set after a native/session failure: never retry a crashing path. */
     @Volatile
     private var disabled = false
+
+    @Volatile
+    private var initInProgress = false
+
+    @Volatile
+    private var statusCallback: ((String) -> Unit)? = null
 
     val isReady: Boolean get() = session != null && !disabled
 
@@ -67,37 +74,63 @@ object YoloArenaDetector {
      * This must never take the app down.
      */
     fun init(context: Context, onStatus: ((String) -> Unit)? = null) {
-        if (session != null || disabled) return
+        if (onStatus != null) statusCallback = onStatus
+        if (session != null || disabled || initInProgress) return
+        initInProgress = true
         val file = File(context.filesDir, MODEL_FILE)
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                if (!file.exists() || sha256(file) != MODEL_SHA256) {
-                    Log.i(TAG, "YOLO: downloading arena model (13.7 MB, one time)")
-                    onStatus?.invoke("Baixando modelo de visão (13,7 MB)...")
-                    download(file)
+                // Download stage: transient failures retry, never disable.
+                var attempt = 0
+                while (!file.exists() || file.length() != MODEL_SIZE ||
+                    sha256(file) != MODEL_SHA256
+                ) {
+                    attempt++
+                    if (attempt > 2) {
+                        Log.e(TAG, "YOLO: download/checksum failed after retries")
+                        statusCallback?.invoke(
+                            "Modelo não baixou (rede?), visão simples ativa"
+                        )
+                        return@launch
+                    }
+                    Log.i(TAG, "YOLO: downloading arena model, attempt $attempt")
+                    statusCallback?.invoke("Baixando modelo de visão (13,7 MB)...")
+                    try {
+                        download(file)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "YOLO: download attempt $attempt failed: ${t.message}")
+                        statusCallback?.invoke(
+                            "Download do modelo falhou: ${shortError(t)}"
+                        )
+                    }
                 }
-                if (sha256(file) != MODEL_SHA256) {
-                    Log.e(TAG, "YOLO: model checksum mismatch, staying on red-bar vision")
-                    file.delete()
+                // Native stage: failure here disables YOLO for the session.
+                try {
+                    val environment = OrtEnvironment.getEnvironment()
+                    val options = OrtSession.SessionOptions().apply {
+                        setIntraOpNumThreads(2)
+                    }
+                    session = environment.createSession(file.absolutePath, options)
+                    env = environment
+                    Log.i(TAG, "YOLO: arena model ready")
+                    statusCallback?.invoke("Visão com identificação de cartas ativa")
+                } catch (t: Throwable) {
                     disabled = true
-                    onStatus?.invoke("Modelo falhou, visão simples ativa")
-                    return@launch
+                    session = null
+                    Log.w(TAG, "YOLO: session failed (${t.message})")
+                    statusCallback?.invoke(
+                        "Modelo não abriu: ${shortError(t)} — visão simples ativa"
+                    )
                 }
-                val environment = OrtEnvironment.getEnvironment()
-                val options = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(2)
-                }
-                session = environment.createSession(file.absolutePath, options)
-                env = environment
-                Log.i(TAG, "YOLO: arena model ready")
-                onStatus?.invoke("Visão com identificação de cartas ativa")
-            } catch (t: Throwable) {
-                disabled = true
-                session = null
-                Log.w(TAG, "YOLO: model unavailable (${t.message}), red-bar vision stays")
-                onStatus?.invoke("Modelo falhou, visão simples ativa")
+            } finally {
+                initInProgress = false
             }
         }
+    }
+
+    private fun shortError(t: Throwable): String {
+        val msg = t.message?.take(60) ?: ""
+        return "${t.javaClass.simpleName} $msg".trim()
     }
 
     private fun download(dest: File) {
@@ -105,8 +138,17 @@ object YoloArenaDetector {
         val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
         conn.connectTimeout = 15_000
         conn.readTimeout = 60_000
+        conn.setRequestProperty("User-Agent", "ClashCommander")
+        if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+            throw IllegalStateException("HTTP ${conn.responseCode}")
+        }
         conn.inputStream.use { input ->
             tmp.outputStream().use { output -> input.copyTo(output) }
+        }
+        if (tmp.length() != MODEL_SIZE) {
+            val got = tmp.length()
+            tmp.delete()
+            throw IllegalStateException("tamanho $got de $MODEL_SIZE")
         }
         if (!tmp.renameTo(dest)) {
             tmp.copyTo(dest, overwrite = true)
@@ -151,6 +193,9 @@ object YoloArenaDetector {
             disabled = true
             session = null
             Log.w(TAG, "YOLO: inference failed (${t.message}), disabled")
+            statusCallback?.invoke(
+                "Modelo falhou no uso: ${shortError(t)} — visão simples ativa"
+            )
             null
         }
     }
